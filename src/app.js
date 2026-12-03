@@ -22,6 +22,10 @@ const {
 
 app.set('trust proxy', true);
 
+// Readiness, for health checks. It comes before the request logger because Docker calls it every
+// few seconds; it logs only when readiness changes.
+app.use('/ready', require('./routes/readiness.route'));
+
 // Serve files from a directory named 'public'
 app.use(express.static('public'));
 app.use(publicUploadPath, express.static(uploadDir));

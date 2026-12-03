@@ -64,7 +64,7 @@ The backend waits until PostgreSQL is healthy, then logs:
 Connected to PostgreSQL 18.6 (...) at postgres:5432/earthquake_hub
 ```
 
-It starts on an empty, unmigrated database, but requests that read or write data fail until you apply the migrations (1.3). If PostgreSQL can't be reached, it logs the error and keeps running, and those requests fail until it's back.
+It starts on an empty, unmigrated database, but requests that read or write data fail until you apply the migrations (1.3). If PostgreSQL can't be reached, it logs the error and keeps running, and those requests fail until it's back. In both cases [`GET /ready`](#readiness-get-ready) returns 503.
 
 ### 1.3 Apply the migrations
 
@@ -103,6 +103,32 @@ docker exec earthquake-hub-postgres psql -U ehub -d earthquake_hub -c "SELECT ex
 #  postgis | 3.6.x
 #  citext  | 1.8
 ```
+
+```sh
+curl -i http://localhost:5000/ready
+# HTTP/1.1 200 OK
+# {"ready":true,"database":"ok","migrations":"ok","schema":"ok"}
+```
+
+#### Readiness: `GET /ready`
+
+`GET /` answers even when the database is down. `GET /ready` answers 200 only when the backend can serve requests that use the database: PostgreSQL answers within 3 seconds, every migration in `src/db/migrations/` has run (with none in the database that this backend doesn't have), and the `accounts`, `devices`, `events` and `job_locks` tables exist. Otherwise it answers 503:
+
+| Response (503) | Meaning | Fix |
+|---|---|---|
+| `"database": "unavailable"` | PostgreSQL is unreachable, refused the login, or didn't answer within 3 seconds | See the backend log, then [troubleshooting](#9-troubleshooting) |
+| `"migrations": "pending"` | Migrations haven't run, or only some have (`pendingMigrations` says how many are left) | `npm run db:pg:migrate` |
+| `"migrations": "unrecognized"` | The database has migrations this backend doesn't have: a newer backend migrated it | Run the newer backend, or restore a backup taken before it |
+| `"schema": "incomplete"` | Every migration has run, but a required table is missing (`missingTables` says how many), for example after an incomplete restore | The log names the tables. Restore the backup again into an empty database |
+
+It only reads: it never creates the `knex_migrations` table or changes anything. The response doesn't say why the database is unavailable or which tables are missing, because the endpoint is public behind nginx (`/api/ready`). The backend logs the reason once, as `Not ready: …`, each time readiness changes, and `Ready: …` when it recovers. It's meant for health checks, such as the backend's Docker Compose health check in earthquake-hub-commons.
+
+Because anyone can call it, it can't slow down other requests:
+
+- It has its own pool of **one** connection (`application_name` `ehub-readiness` in `pg_stat_activity`), separate from the pool API requests use.
+- Getting that connection, connecting, and each query are limited to 3 seconds; PostgreSQL cancels a slower query (`statement_timeout`).
+- One check runs at a time. Requests that arrive during a check get its result.
+- After a failed check its connection is closed, so the next check starts on a new one.
 
 ### Starting over
 
@@ -503,4 +529,6 @@ Anything written to PostgreSQL after 2026-11-06 02:49 UTC is not in the archive.
 | `npm run test:integration` fails with `Could not find a working container runtime strategy` | Docker isn't running (or you ran it inside a container) | Start Docker Desktop and run it on your machine |
 | `earthquake-hub-postgres` never becomes healthy | Usually an init error on first start | `docker logs earthquake-hub-postgres`; if the volume is half-initialized, [start over](#starting-over) |
 | `relation "job_locks" does not exist` (or another table) | The migrations haven't run | `npm run db:pg:migrate` |
+| `GET /ready` returns 503 with `"migrations": "pending"` | Some or all migrations haven't run | `npm run db:pg:migrate`, then `npm run db:pg:status` |
+| `GET /ready` returns 503 with `"database": "unavailable"` | PostgreSQL is down, unreachable, refused the login, or didn't answer within 3 seconds | The backend log's `Not ready: PostgreSQL unavailable (…)` line has the error; match it to the rows above |
 | `KnexTimeoutError: Knex: Timeout acquiring a connection. The pool is probably full`, while PostgreSQL is up | New connections waited behind slow DNS lookups. Before the fix, a full event list sent a GeoServe request for every event without a place, and an unresolvable `GEOSERVE_HOST` (as in dev) kept Node's 4 DNS threads busy for minutes | Fixed in `a3a96fb` and `4fdf2f5`: at most 2 GeoServe requests at once, none for 60 s after GeoServe can't be reached, and 2 pool connections kept open. If it comes back, check that `GEOSERVE_HOST` resolves inside the backend container |
