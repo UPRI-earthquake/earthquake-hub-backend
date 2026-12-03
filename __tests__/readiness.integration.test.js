@@ -131,9 +131,13 @@ describe('GET /ready', () => {
     cleanups.push(() => db.destroy());
     return db;
   };
+  // The readiness pool's sessions. A new connection first runs `select version()`, so "active" alone
+  // can be that query; waitingOnLock is the readiness query itself, blocked by a test's lock.
   const readinessSessions = async () => {
     const { rows: [row] } = await pg.db.raw(`
-      SELECT count(*)::int AS connections, count(*) FILTER (WHERE state = 'active')::int AS active
+      SELECT count(*)::int AS connections,
+             count(*) FILTER (WHERE state = 'active')::int AS active,
+             count(*) FILTER (WHERE state = 'active' AND wait_event_type = 'Lock')::int AS "waitingOnLock"
       FROM pg_stat_activity WHERE application_name = 'ehub-readiness'`);
     return row;
   };
@@ -265,16 +269,20 @@ describe('GET /ready', () => {
     cleanups.push(() => (lock.isCompleted() ? null : lock.rollback()));
 
     const checks = readyTimes(app, CONCURRENT_REQUESTS);
-    await waitFor(async () => (await readinessSessions()).active === 1, 'the readiness query to start');
-    const during = await readinessSessions();
+    // Assert on the same sample that showed the query waiting: a second look could fall between queries
+    let during;
+    await waitFor(async () => {
+      during = await readinessSessions();
+      return during.waitingOnLock > 0;
+    }, 'the readiness query to wait on the lock');
     const api = await Promise.all(Array.from({ length: 5 }, () => timed(() => request(app).get('/device/all'))));
     const results = await checks;
-    await waitFor(async () => (await readinessSessions()).active === 0, 'the readiness query to be cancelled', 2000);
+    await waitFor(async () => (await readinessSessions()).waitingOnLock === 0, 'the readiness query to be cancelled', 2000);
     await lock.rollback();
     const after = await request(app).get('/ready');
     const apiAfter = await request(app).get('/device/all');
 
-    expect(during).toEqual({ connections: 1, active: 1 });
+    expect(during).toEqual({ connections: 1, active: 1, waitingOnLock: 1 });
     // The app's own pool is untouched: API requests answer while the readiness query waits
     api.forEach(({ res, elapsed }) => {
       expect(res.status).toBe(200);
