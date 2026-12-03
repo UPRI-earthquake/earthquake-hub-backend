@@ -41,6 +41,30 @@ jobs:
           CI: 'true'
         run: npm test -- --runInBand --watch=false
 
+  readiness-integration:
+    # GET /ready is the deployment health check, so its tests run on every PR. They start PostgreSQL
+    # with Testcontainers, which uses the runner's Docker.
+    name: Readiness integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run readiness integration tests
+        env:
+          NODE_ENV: test
+          CI: 'true'
+        run: npx jest --config jest.integration.config.js --runInBand __tests__/readiness.integration.test.js
+
   docker-build:
     name: Docker build (no push)
     runs-on: ubuntu-latest
@@ -54,7 +78,7 @@ jobs:
   auto-staging-preflight:
     name: Staging image preflight (read-only)
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/staging' }}
-    needs: [validate, docker-build]
+    needs: [validate, readiness-integration, docker-build]
     runs-on: ubuntu-latest
     permissions:
       contents: read

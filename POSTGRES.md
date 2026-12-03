@@ -107,20 +107,28 @@ docker exec earthquake-hub-postgres psql -U ehub -d earthquake_hub -c "SELECT ex
 ```sh
 curl -i http://localhost:5000/ready
 # HTTP/1.1 200 OK
-# {"ready":true,"database":"ok","migrations":"ok"}
+# {"ready":true,"database":"ok","migrations":"ok","schema":"ok"}
 ```
 
 #### Readiness: `GET /ready`
 
-`GET /` answers even when the database is down. `GET /ready` answers 200 only when the backend can serve requests that use the database: PostgreSQL answers within 3 seconds, and every migration in `src/db/migrations/` has run, with none in the database that this backend doesn't have. Otherwise it answers 503:
+`GET /` answers even when the database is down. `GET /ready` answers 200 only when the backend can serve requests that use the database: PostgreSQL answers within 3 seconds, every migration in `src/db/migrations/` has run (with none in the database that this backend doesn't have), and the `accounts`, `devices`, `events` and `job_locks` tables exist. Otherwise it answers 503:
 
 | Response (503) | Meaning | Fix |
 |---|---|---|
 | `"database": "unavailable"` | PostgreSQL is unreachable, refused the login, or didn't answer within 3 seconds | See the backend log, then [troubleshooting](#9-troubleshooting) |
 | `"migrations": "pending"` | Migrations haven't run, or only some have (`pendingMigrations` says how many are left) | `npm run db:pg:migrate` |
 | `"migrations": "unrecognized"` | The database has migrations this backend doesn't have: a newer backend migrated it | Run the newer backend, or restore a backup taken before it |
+| `"schema": "incomplete"` | Every migration has run, but a required table is missing (`missingTables` says how many), for example after an incomplete restore | The log names the tables. Restore the backup again into an empty database |
 
-It only reads: it never creates the `knex_migrations` table or changes anything. The response doesn't say why the database is unavailable, because the endpoint is public behind nginx (`/api/ready`). The backend logs the reason once, as `Not ready: …`, each time readiness changes, and `Ready: …` when it recovers. It's meant for health checks, such as the backend's Docker Compose health check in earthquake-hub-commons.
+It only reads: it never creates the `knex_migrations` table or changes anything. The response doesn't say why the database is unavailable or which tables are missing, because the endpoint is public behind nginx (`/api/ready`). The backend logs the reason once, as `Not ready: …`, each time readiness changes, and `Ready: …` when it recovers. It's meant for health checks, such as the backend's Docker Compose health check in earthquake-hub-commons.
+
+Because anyone can call it, it can't slow down other requests:
+
+- It has its own pool of **one** connection (`application_name` `ehub-readiness` in `pg_stat_activity`), separate from the pool API requests use.
+- Getting that connection, connecting, and each query are limited to 3 seconds; PostgreSQL cancels a slower query (`statement_timeout`).
+- One check runs at a time. Requests that arrive during a check get its result.
+- After a failed check its connection is closed, so the next check starts on a new one.
 
 ### Starting over
 
