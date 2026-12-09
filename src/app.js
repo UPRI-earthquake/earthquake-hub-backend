@@ -125,6 +125,8 @@ app.use('/eq-events', require('./routes/EQevents.route'));
 app.use('/significant-eqs', require('./routes/significantEQs.route'));
 app.use('/overlays', require('./routes/overlays.route'));
 app.use('/comments', require('./routes/comments.route'));
+app.use('/search', require('./routes/search.route'));
+app.use('/places', require('./routes/places.route'));
 
 function getValidationErrorMessages(err) {
   if (Array.isArray(err.details)) {
