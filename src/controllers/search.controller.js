@@ -22,7 +22,12 @@ exports.search = async (req, res, next) => {
   }
 
   try {
-    const { keyword, limit, offset } = value;
+    let { keyword, limit, offset } = value;
+
+    // Limit keyword to max 50 characters via truncation
+    keyword = keyword.trim().slice(0, 50);
+    
+
     const places = await PlacesService.searchPlaces(keyword, limit, offset);
 
     res.message = 'Search completed successfully';

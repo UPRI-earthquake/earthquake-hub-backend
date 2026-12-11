@@ -1,18 +1,22 @@
-const toPlace = (row) => (!row ? null : {
+const toPlaceSummary = (row) => ({
   id: row.id,
-  psgcId: row.psgc_id,
   psgcCode: row.psgc_code,
   name: row.name,
   altName: row.alt_name,
   scope: row.scope,
-  muncityId: row.muncity_id,
-  provinceId: row.province_id,
-  regionId: row.region_id,
   parents: {
     ...(row.muncity_name != null && { muncity: row.muncity_name }),
     ...(row.province_name != null && { province: row.province_name }),
     ...(row.region_name != null && { region: row.region_name }),
   },
+});
+
+const toPlace = (row) => (!row ? null : {
+  ...toPlaceSummary(row),
+  psgcId: row.psgc_id,
+  muncityId: row.muncity_id,
+  provinceId: row.province_id,
+  regionId: row.region_id,
   source: row.source,
   geometry: row.geometry,
   createdAt: row.created_at,
@@ -25,12 +29,34 @@ const createPlacesRepo = (db) => {
     .leftJoin('places as muncity', 'muncity.id', 'place.muncity_id')
     .leftJoin('places as province', 'province.id', 'place.province_id')
     .leftJoin('places as region', 'region.id', 'place.region_id')
-    .select('place.*', 'muncity.name as muncity_name', 'province.name as province_name', 'region.name as region_name');
+    .select(
+      'place.id',
+      'place.psgc_code',
+      'place.name',
+      'place.alt_name',
+      'place.scope',
+      'muncity.name as muncity_name',
+      'province.name as province_name',
+      'region.name as region_name',
+    );
 
   async function findById(id) {
     if (typeof id !== 'string') return null;
 
-    return toPlace(await selectPlaces().where('place.id', id).first());
+    const row = await selectPlaces()
+      .select(
+        'place.psgc_id',
+        'place.muncity_id',
+        'place.province_id',
+        'place.region_id',
+        'place.source',
+        'place.geometry',
+        'place.created_at',
+        'place.updated_at',
+      )
+      .where('place.id', id)
+      .first();
+    return toPlace(row);
   }
 
   async function searchByName(tokens, { limit, offset = 0 } = {}) {
@@ -63,7 +89,7 @@ const createPlacesRepo = (db) => {
     if (limit !== undefined) query.limit(limit);
     if (offset > 0) query.offset(offset);
 
-    return (await query).map(toPlace);
+    return (await query).map(toPlaceSummary);
   }
 
   return { findById, searchByName };
