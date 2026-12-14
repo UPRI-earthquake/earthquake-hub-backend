@@ -1,10 +1,21 @@
+const deploymentEnvironment = process.env.EHUB_DEPLOYMENT_ENV;
+if (deploymentEnvironment !== undefined &&
+    !['development', 'staging', 'production'].includes(deploymentEnvironment)) {
+  console.error('EHUB_DEPLOYMENT_ENV must be development, staging, or production.');
+  process.exit(1);
+}
+
 const dns = require('dns');
 const os = require('os');
 const http = require('http');
 const app = require('./app');
 const MessagingService = require('./services/messaging.service');
-const SubscriptionCleanupService = require('./services/subscriptionCleanup.service');
+const JobLockCleanupService = require('./services/jobLockCleanup.service');
 const logger = require('./middlewares/logger.middleware');
+
+logger.info(deploymentEnvironment
+  ? `Deployment environment: ${deploymentEnvironment}`
+  : 'Deployment environment is unset (standalone or legacy startup).');
 
 // cron setup
 const { startEnrichmentScheduler } = require('./job/enrichment.job');
@@ -14,14 +25,13 @@ const port = process.env.NODE_ENV === 'production'
              : process.env.BACKEND_DEV_PORT;
 
 // Keep side-effectful services (DB, SSE listeners) here so tests can import app without them
-const mongodb = require('./services/mongodb.service');
-mongodb.connect(); // Required by notifs router
+const postgres = require('./db/knex');
+postgres.connect();
 
 // start cron enrichment
 startEnrichmentScheduler();
 
-SubscriptionCleanupService.startSubscriptionCleanupScheduler();
-console.log('mongodb-host: ' + process.env.MONGO_HOST);
+JobLockCleanupService.startJobLockCleanupScheduler();
 
 // Run Server
 if (process.env.NODE_ENV === 'production'){

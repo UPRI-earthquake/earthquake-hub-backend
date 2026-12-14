@@ -22,6 +22,10 @@ const {
 
 app.set('trust proxy', true);
 
+// Readiness, for health checks. It comes before the request logger because Docker calls it every
+// few seconds; it logs only when readiness changes.
+app.use('/ready', require('./routes/readiness.route'));
+
 // Serve files from a directory named 'public'
 app.use(express.static('public'));
 app.use(publicUploadPath, express.static(uploadDir));
@@ -59,7 +63,7 @@ if (process.env.NODE_ENV !== 'production' && process.env.NODE_ENV !== 'test') {
         },
       },
     },
-    apis: ['./src/routes/*.js', './src/models/*.js'],
+    apis: ['./src/routes/*.js'],
     failOnErrors: true,
   };
   const specs = swaggerJsDoc(options);
@@ -117,7 +121,6 @@ app.get('/', (req, res) => {
 app.use('/accounts', require('./routes/accounts.route'));
 app.use('/device', require('./routes/devices.route'));
 app.use('/messaging', require('./routes/messaging.route'));
-app.use('/notifications', require('./routes/notifications.route'));
 app.use('/eq-events', require('./routes/EQevents.route'));
 app.use('/significant-eqs', require('./routes/significantEQs.route'));
 app.use('/overlays', require('./routes/overlays.route'));

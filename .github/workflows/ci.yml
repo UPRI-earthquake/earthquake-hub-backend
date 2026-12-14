@@ -35,15 +35,35 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Generate isolated CI-only web push keys
-        run: |
-          node -e 'const fs = require("fs"); const k = require("web-push").generateVAPIDKeys(); fs.appendFileSync(process.env.GITHUB_ENV, "PUBLIC_VAPID_KEY=" + k.publicKey + "\nPRIVATE_VAPID_KEY=" + k.privateKey + "\nWEB_PUSH_CONTACT=mailto:ci@example.com\n");'
-
       - name: Run Jest tests
         env:
           NODE_ENV: test
           CI: 'true'
         run: npm test -- --runInBand --watch=false
+
+  readiness-integration:
+    # GET /ready is the deployment health check, so its tests run on every PR. They start PostgreSQL
+    # with Testcontainers, which uses the runner's Docker.
+    name: Readiness integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run readiness integration tests
+        env:
+          NODE_ENV: test
+          CI: 'true'
+        run: npx jest --config jest.integration.config.js --runInBand __tests__/readiness.integration.test.js
 
   docker-build:
     name: Docker build (no push)
@@ -58,7 +78,7 @@ jobs:
   auto-staging-preflight:
     name: Staging image preflight (read-only)
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/staging' }}
-    needs: [validate, docker-build]
+    needs: [validate, readiness-integration, docker-build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
