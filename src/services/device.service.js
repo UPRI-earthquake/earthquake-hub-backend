@@ -1,5 +1,20 @@
-const Device = require('../models/device.model');
-const Account = require('../models/account.model');
+const AccountsRepo = require('../repositories/accounts.repo');
+const DevicesRepo = require('../repositories/devices.repo');
+const { DuplicateKeyError, StillReferencedError } = require('../repositories/errors');
+const { withTransaction } = require('../repositories/transactions');
+const {generateAMStationCode} = require('../controllers/helpers')
+
+// Runs a link's writes (device + account list + release history) together in a transaction, so a
+// failed step leaves nothing half-done. Resolves to null instead of throwing when the device collides
+// with another device's identity (network+station, streamId or macAddress).
+async function writeLinkTogether(fn) {
+  try {
+    return await withTransaction(fn);
+  } catch (err) {
+    if (err instanceof DuplicateKeyError) return null;
+    throw err;
+  }
+}
 
 /***************************************************************************
   * getAllDeviceLocations:
@@ -28,7 +43,8 @@ const Account = require('../models/account.model');
   *       along with an empty array of devices.
  ***************************************************************************/
 exports.getAllDeviceLocations = async () => {
-  const allDevices = await Device.find();
+  // The station map needs every device, but only these fields.
+  const allDevices = await DevicesRepo.listLocations();
 
   if( ! allDevices){
     return {str: 'noDevicesFound'};
@@ -39,6 +55,7 @@ exports.getAllDeviceLocations = async () => {
     code: device.station,
     latitude: device.latitude,
     longitude: device.longitude,
+    activity: device.activity,
     description: device.description
   }));
 
@@ -79,31 +96,44 @@ exports.getAllDeviceLocations = async () => {
   *       an empty array of devices.
  ***************************************************************************/
 exports.getAccountDevices = async (username) => {
-  const citizen = await Account.findOne({ 'username': username }).populate('devices');
+  const citizen = await AccountsRepo.findByUsername(username);
   if( ! citizen) { return {str: 'usernameNotFound'} }
 
+  const linkedDevices = await DevicesRepo.listAccountDevices(citizen.id);
   let devicePayload = [];
 
-  if (citizen.devices) {
-    devicePayload = citizen.devices.map(device => {
+  if (linkedDevices.length > 0) {
+    devicePayload = linkedDevices.map(device => {
       let status = '';
       let statusSince = 'Not Available';
       
-      if (device.macAddress === 'TO_BE_LINKED') {
+      if (!device.macAddress) {
         status = 'Not Yet Linked';
+      } else if (device.activity === 'unlinked') {
+        status = 'Unlinked';
+        statusSince = device.activityToggleTime.toUTCString();
       } else if (device.activity === 'inactive') {
-        status = 'Not Streaming';
+        status = 'Inactive';
+        statusSince = device.activityToggleTime.toUTCString();
+      } else if (device.activity === 'active' || device.activity === 'streaming') {
+        status = 'Streaming';
         statusSince = device.activityToggleTime.toUTCString();
       } else {
-        status = 'Streaming';
+        status = 'Inactive';
         statusSince = device.activityToggleTime.toUTCString();
       }
 
       const deviceInfo = {
         network: device.network,
         station: device.station,
+        description: device.description,
+        activity: device.activity,
         status: status,
-        statusSince: statusSince
+        statusSince: statusSince,
+        activityToggleTime: device.activityToggleTime,
+        longitude: device.longitude,
+        latitude: device.latitude,
+        elevation: device.elevation,
       };
 
       return deviceInfo;
@@ -112,7 +142,8 @@ exports.getAccountDevices = async (username) => {
 
   return {
     str: 'success',
-    devices: devicePayload
+    devices: devicePayload,
+    releasedDevices: await DevicesRepo.listReleases(citizen.id),
   };
 }
 
@@ -146,30 +177,38 @@ exports.getAccountDevices = async (username) => {
   *     - If the specified device does not exist in the database, the function will return a status of "deviceNotFound."
   *     - If the device status is successfully retrieved, the function will return a status of "success"
   *       along with an object containing the device's status information (status, network, station, and statusSince).
-  *     - If the device is not yet linked (macAddress is 'TO_BE_LINKED'), the status will be "Not yet linked" with a null statusSince.
+  *     - If the device is not yet linked (macAddress is null), the status will be "Not yet linked" with a null statusSince.
  ***************************************************************************/
 exports.getDeviceStatus = async (network, station) => {
-  const device = await Device.findOne({ network: network, station: station });
+  const device = await DevicesRepo.findByNetworkStation(network, station);
   if( ! device) { return {str: 'deviceNotFound'} }
 
   let status = '';
   let statusSince = null;
 
-  if (device.macAddress === 'TO_BE_LINKED') {
-    status = 'Not yet linked';
+  if (!device.macAddress) {
+    status = 'Not Yet Linked';
+  } else if (device.activity === 'unlinked') {
+    status = 'Unlinked';
+    statusSince = device.activityToggleTime;
   } else if (device.activity === 'inactive') {
-    status = 'Not streaming';
+    status = 'Inactive';
+    statusSince = device.activityToggleTime;
+  } else if (device.activity === 'active' || device.activity === 'streaming') {
+    status = 'Streaming';
     statusSince = device.activityToggleTime;
   } else {
-    status = 'Streaming';
+    status = 'Inactive';
     statusSince = device.activityToggleTime;
   }
 
   let deviceStatus = {
     network: device.network,
     station: device.station,
+    activity: device.activity,
     status: status,
-    statusSince: statusSince
+    statusSince: statusSince,
+    activityToggleTime: device.activityToggleTime,
   };
 
   return {
@@ -179,74 +218,23 @@ exports.getDeviceStatus = async (network, station) => {
 }
 
 /***************************************************************************
-  * addDevice:
-  *     Adds a new device entry to the database and associates it with the specified username.
-  * 
-  * Inputs:
-  *     username: string       // The username of the account to associate the new device with.
-  *     network: string        // The name of the network to which the device belongs.
-  *     station: string        // The station code of the new device.
-  *     elevation: number      // The elevation value of the new device.
-  *     latitude: number       // The latitude coordinate of the new device.
-  *     longitude: number      // The longitude coordinate of the new device.
-  * 
-  * Outputs:
-  *     "success":             if the device was successfully added and associated with the username.
-  *     "detailsAlreadyUsed":  if the provided device details (network and station) are already used by another device.
-  * 
-  * Note:
-  *     - This function is asynchronous and returns a Promise that resolves to the result status string.
-  *     - Before adding the new device, the function checks if the specified device details (network and station) are not
-  *       already associated with another device in the database. If the details are already used, the function will return
-  *       "detailsAlreadyUsed" without adding the device.
-  *     - If the device is successfully added and linked to the specified username, the function will return "success."
-  *     - The function will update the 'devices' array under the 'accounts' collection to associate the new device with the
-  *       provided username.
- ***************************************************************************/
-exports.addDevice = async (username, network, station, elevation, latitude, longitude) => {
-  // check if user inputs for the device are not yet saved in the database
-  const deviceDetailsCheck = await Device.findOne({
-    network: network,
-    station: station,
-  });
-  if (deviceDetailsCheck) {
-    // throw Error('Username does not exist')r
-    return 'detailsAlreadyUsed';
-  }
-
-  const newDevice = new Device({
-    description: `${username}'s device`,
-    network: network.toUpperCase(),
-    station: station.toUpperCase(),
-    elevation: elevation,
-    longitude: longitude,
-    latitude: latitude
-  });
-  await newDevice.save(); // save new entry to device collections
-
-  const currentAccount = await Account.findOne({ 'username' : username });
-  await currentAccount.updateOne({ // update devices array under accounts collection
-    $push: { devices: newDevice._id }
-  });
-  
-  return 'success';
-}
-
-/***************************************************************************
   * linkDevice:
-  *     Links a physical device to an existing user account and updates the device record in the database.
+  *     Adds device record to user's device list
   * 
   * Inputs:
   *     username: string       // The username of the account to which the device will be linked.
+  *     elevation: number      // The elevation value of the new device.
+  *     latitude: number       // The latitude coordinate of the new device.
+  *     longitude: number      // The longitude coordinate of the new device.
   *     macAddress: string     // The MAC address of the device to be linked.
   *     streamId: string       // The unique stream identifier of the device.
   * 
   * Output str:
-  *     "success":             if the device was successfully linked to the user account and device information updated.
-  *     "alreadyLinked":       if a device with the specified MAC address already exists in the database.
-  *     "usernameNotFound":    if the provided username does not exist in the database.
-  *     "deviceNotFound":      if a device with the specified network and station is not found in the database.
-  *     "deviceNotOwned":      if the specified device is not owned by the provided username.
+  *     "success":                if the device was successfully added to the user account
+  *     "alreadyLinked":          if a device with the specified MAC address already exists in user's device list.
+  *     "alreadyLinkedToSomeone": if a device with the specified MAC address already belongs to someone else's device list
+  *     "incorrectAMStation":     if an AM device doesn't follow the correct station code naming convention
+  *     "usernameNotFound":       if the provided username does not exist in the database.
   * 
   * Returns:
   *     An object with the following structure:
@@ -258,52 +246,182 @@ exports.addDevice = async (username, network, station, elevation, latitude, long
   * 
   * Note:
   *     - This function is asynchronous and returns a Promise that resolves to the output object.
-  *     - To link the device, the function first finds the device in the database using the specified network and station.
-  *       This means that the device has to be "added" first before "linked"
-  *     - If the device is successfully linked to the user account and the device information is updated, the function will return
-  *       "success" along with an object containing the updated device information.
  ***************************************************************************/
-exports.linkDevice = async(username, macAddress, streamId) => {
-  // check if device's mac address already exists in the database
-  const deviceExists = await Device.exists({
-    macAddress: macAddress
-  })
-
-  if (deviceExists) { // device is already saved to db
-    // Send message to front end that device is already used
-    return {str:'alreadyLinked'};
-  }
-
-  const user = await Account.findOne({ 'username': username }).populate('devices')
-  if(!user){
+exports.linkDevice = async(username, elevation, longitude, latitude, macAddress, streamId) => {
+  // check if user exists
+  const currentAccount = await AccountsRepo.findByUsername(username);
+  if(!currentAccount){
     return {str:'usernameNotFound'};
   }
 
+  // Parse device details early
+  const [network, station] = streamId.split(",")[0].split("_")
 
-  // Must be an existing user account to accept device linking request - update db.
-  // get device with same Network and Station
-  const [network, station, loc, channel] = streamId.split(",")[0].split("_")
-  const device = await Device.findOne({ network:network, station:station })
+  // check if user already has the device in their record
+  const accountDevices = await DevicesRepo.listAccountDevices(currentAccount.id);
+  const deviceOwned = accountDevices.find(device => device.macAddress === macAddress);
+  if(deviceOwned){
+    // If the device is marked unlinked, treat this as a relink that restores activity only.
+    if (deviceOwned.activity === 'unlinked') {
+      const relinked = await writeLinkTogether(async (tx) => {
+        const updated = await DevicesRepo.update(deviceOwned.id, {
+          description: `${username}'s device`,
+          network: (network || deviceOwned.network || '').toUpperCase(),
+          station: (station || deviceOwned.station || '').toUpperCase(),
+          elevation: elevation,
+          longitude: longitude,
+          latitude: latitude,
+          streamId: streamId,
+          activity: 'inactive',
+          activityToggleTime: new Date(),
+        }, { tx });
+        await DevicesRepo.clearReleases({ deviceId: updated.id, streamId, macAddress }, { tx });
+        return updated;
+      });
+      if (!relinked) {
+        return { str: 'alreadyLinkedToSomeone' };
+      }
 
-  if(!device){
-    return {str:'deviceNotFound'};
+      const payload = {
+        deviceInfo: {
+          network: relinked.network,
+          station: relinked.station,
+          longitude: relinked.longitude,
+          latitude: relinked.latitude,
+          elevation: relinked.elevation,
+          streamId: relinked.streamId
+        }
+      };
+      return { str: 'success', payload };
+    }
+
+    const payload = {
+      deviceInfo: {
+        network: deviceOwned.network,
+        station: deviceOwned.station,
+        longitude: deviceOwned.longitude,
+        latitude: deviceOwned.latitude,
+        elevation: deviceOwned.elevation,
+        streamId: deviceOwned.streamId
+      }
+    }
+    await DevicesRepo.clearReleases({
+      deviceId: deviceOwned.id,
+      streamId,
+      macAddress,
+    });
+    return {str:'alreadyLinked', payload: payload};
   }
 
-  // find the index of the device in the user.devices array
-  const index = user.devices.findIndex(dev => dev.id === device.id);
+  // Takes back an existing, unlinked device record for this account, refreshing its details. The
+  // checks made before this ran outside the transaction, so two links can pass them at the same time:
+  // the row is locked and `isClaimable` checked again on it, and only the first link takes it.
+  const relinkUnlinked = async (existing, isClaimable) => {
+    const relinked = await writeLinkTogether(async (tx) => {
+      const locked = await DevicesRepo.lockById(existing.id, { tx });
+      if (!locked) return { taken: true };
+      if (!isClaimable(locked)) {
+        // This account's own request, sent twice, may have just taken it back
+        const ownedNow = locked.ownerAccountId === currentAccount.id && locked.macAddress === macAddress;
+        return ownedNow ? { alreadyLinked: true, device: locked } : { taken: true };
+      }
 
-  if (index === -1) {
-    // device not found in the account.devices array, handle error or return null
-    return {str:'deviceNotOwned'};
+      const updated = await DevicesRepo.update(existing.id, {
+        description: `${username}'s device`,
+        network: (network || existing.network || '').toUpperCase(),
+        station: (station || existing.station || '').toUpperCase(),
+        elevation: elevation,
+        longitude: longitude,
+        latitude: latitude,
+        streamId: streamId,
+        macAddress: macAddress,
+        activity: 'inactive',
+        activityToggleTime: new Date(),
+      }, { tx });
+      // Backfill account association if legacy unlinking removed it.
+      await DevicesRepo.addToAccount(currentAccount.id, [updated.id], { tx });
+      await DevicesRepo.clearReleases({ deviceId: updated.id, streamId, macAddress }, { tx });
+      return { device: updated };
+    });
+    if (!relinked || relinked.taken) {
+      return { str: 'alreadyLinkedToSomeone' };
+    }
+
+    const { device } = relinked;
+    const payload = {
+      deviceInfo: {
+        network: device.network,
+        station: device.station,
+        longitude: device.longitude,
+        latitude: device.latitude,
+        elevation: device.elevation,
+        streamId: device.streamId
+      }
+    };
+    return { str: relinked.alreadyLinked ? 'alreadyLinked' : 'success', payload };
+  };
+
+  // check if device's mac address already exists in the database
+  const device = await DevicesRepo.findByMacAddress(macAddress)
+  if (device) { // device is already saved to db
+    const [existingOwner] = await DevicesRepo.findAccountsListing(device.id);
+
+    // Preserve ownership history: only the last linked account may relink.
+    if (existingOwner && existingOwner.username !== username) {
+      return {str:'alreadyLinkedToSomeone'};
+    }
+
+    if (device.activity === 'unlinked') {
+      // Still this MAC's record, still unlinked, and owned by no one else
+      return relinkUnlinked(device, (locked) => locked.macAddress === macAddress
+        && locked.activity === 'unlinked'
+        && (locked.ownerAccountId === null || locked.ownerAccountId === currentAccount.id));
+    }
+
+    return {str:'alreadyLinkedToSomeone'};
   }
 
-  //Update device info
-  device.macAddress = macAddress
-  device.streamId = streamId
-  device.save()
+  //check mac and station if device is from AM network
+  if(network === 'AM'){
+    correctStationCode = generateAMStationCode(macAddress)
+    if (station !== correctStationCode){
+      return {str:'incorrectAMStation'};
+    }
+  }
+
+  // A sensor reset while earthquake history listed it keeps its record, cleared of its stream ID and
+  // MAC (see resetDeviceLink): linking the sensor again takes that record back. Only after the
+  // station check above, so the station code really belongs to this MAC.
+  const cleared = await DevicesRepo.findByNetworkStation((network || '').toUpperCase(), (station || '').toUpperCase());
+  if (cleared && !cleared.macAddress && !cleared.streamId) {
+    // Still cleared: no other link has taken it back meanwhile
+    return relinkUnlinked(cleared, (locked) => !locked.macAddress && !locked.streamId);
+  }
+
+  // Create new device with provided info and add it to the account's device list, together; a
+  // collision means another record already has this station/stream/MAC
+  const newDevice = await writeLinkTogether(async (tx) => {
+    const created = await DevicesRepo.create({
+      description: `${username}'s device`,
+      network: network.toUpperCase(),
+      station: station.toUpperCase(),
+      elevation: elevation,
+      longitude: longitude,
+      latitude: latitude,
+      macAddress: macAddress,
+      streamId: streamId,
+      activityToggleTime: new Date(),
+    }, { tx });
+    await DevicesRepo.addToAccount(currentAccount.id, [created.id], { tx });
+    await DevicesRepo.clearReleases({ deviceId: created.id, streamId, macAddress }, { tx });
+    return created;
+  });
+  if (!newDevice) {
+    return { str: 'alreadyLinkedToSomeone' };
+  }
 
   // Query updated device information
-  const updatedDevice = await Device.findOne({ _id: device._id })
+  const updatedDevice = await DevicesRepo.findById(newDevice.id)
 
   const payload = {
     deviceInfo: {
@@ -346,37 +464,132 @@ exports.linkDevice = async(username, macAddress, streamId) => {
   *       "success".
  ***************************************************************************/
 exports.unlinkDevice = async(username, macAddress, streamId) => {
-  const user = await Account.findOne({ 'username': username }).populate('devices')
+  const user = await AccountsRepo.findByUsername(username)
   if(!user){
     return {str:'usernameNotFound'};
   }
 
   // Must be an existing user account to accept device unlinking request - update db.
   // get device with same Network and Station
-  const [network, station, loc, channel] = streamId.split(",")[0].split("_")
-  const device = await Device.findOne({ network:network, station:station })
+  const [network, station] = streamId.split(",")[0].split("_")
+  const device = await DevicesRepo.findByNetworkStation(network, station)
 
   if(!device){
     return {str:'deviceNotFound'};
   }
 
-  // find the index of the device in the user.devices array
-  const index = user.devices.findIndex(dev => dev.id === device.id);
+  // find the index of the device in the account's device list
+  const userDevices = await DevicesRepo.listAccountDevices(user.id);
+  const index = userDevices.findIndex(dev => dev.id === device.id);
 
   if (index === -1) {
     // device not found in the account.devices array, handle error or return null
     return {str:'deviceNotOwned'};
   }
 
-  
-  user.devices.pull(device); // Delete the device._id from Accounts.devices array
-  await user.save(); // Save the user object to persist the changes
+  const releaseTimestamp = new Date();
+  const releaseSnapshot = {
+    deviceId: device.id,
+    streamId: device.streamId,
+    macAddress: device.macAddress,
+    network: device.network,
+    station: device.station,
+    description: device.description,
+    longitude: device.longitude,
+    latitude: device.latitude,
+    elevation: device.elevation,
+    releasedAt: releaseTimestamp,
+    reason: 'unlink',
+  };
 
-
-  // Delete the device information in Devices collection
-  await Device.findOneAndDelete({ network:network, station:station })
+  await withTransaction(async (tx) => {
+    await DevicesRepo.update(device.id, {
+      activity: 'unlinked',
+      activityToggleTime: releaseTimestamp,
+      rshakeAlertCredentialHash: null,
+      rshakeAlertCredentialIssuedAt: null,
+    }, { tx });
+    await DevicesRepo.recordRelease(user.id, device.id, releaseSnapshot, { tx });
+  });
 
   return {str:'success'}
 }
 
+/***************************************************************************
+  * resetDeviceLink:
+  *     Removes a device record entirely and detaches all account references,
+  *     including released-device history entries that still point to it.
+  *     A device that earthquake history lists (PostgreSQL keeps those) stays
+  *     instead, cleared of its stream ID, MAC and alert credential, so the
+  *     history keeps its station; linking the sensor again takes it back.
+  * 
+  * Inputs:
+  *     username:    string // Requesting user's username (from token)
+  *     macAddress:  string // MAC address identifier
+  *     streamId:    string // Stream ID identifier
+  * 
+  * Output str:
+  *     "success":             when device record and associations are removed
+  *     "deviceNotFound":      when no device matches the provided identifiers
+  *     "identifierMismatch":  when macAddress and streamId point to different records
+  *     "deviceOwnedElsewhere":when the device is linked to another account
+  ***************************************************************************/
+exports.resetDeviceLink = async (username, macAddress, streamId) => {
+  if (!macAddress && !streamId) {
+    return { str: 'missingIdentifiers' };
+  }
 
+  const candidates = await DevicesRepo.findByMacAddressOrStreamId({ macAddress, streamId });
+  if (!candidates || candidates.length === 0) {
+    return { str: 'deviceNotFound' };
+  }
+
+  const uniqueIds = [...new Set(candidates.map((device) => device.id))];
+  if (uniqueIds.length > 1) {
+    return { str: 'identifierMismatch' };
+  }
+
+  const device = candidates[0];
+  const linkedAccounts = await DevicesRepo.findAccountsListing(device.id);
+  const linkedUsernames = linkedAccounts.map((acc) => acc.username);
+  const ownedByRequester = username && linkedUsernames.includes(username);
+
+  // Unauthenticated resets are only allowed when no account references exist.
+  // Even if activity is marked "unlinked", require auth when account links remain.
+  if (!username && linkedUsernames.length > 0) {
+    return { str: 'authRequired', linkedUsernames };
+  }
+
+  if (linkedUsernames.length > 0 && username && !ownedByRequester) {
+    return { str: 'deviceOwnedElsewhere', linkedUsernames };
+  }
+
+  await DevicesRepo.removeFromAllAccounts(device.id);
+  await DevicesRepo.clearReleases({
+    deviceId: device.id,
+    streamId: device.streamId || streamId,
+    macAddress: device.macAddress || macAddress,
+  });
+
+  try {
+    await DevicesRepo.remove(device.id);
+  } catch (err) {
+    if (!(err instanceof StillReferencedError)) throw err;
+    await DevicesRepo.update(device.id, {
+      streamId: null,
+      macAddress: null,
+      activity: 'unlinked',
+      activityToggleTime: new Date(),
+      rshakeAlertCredentialHash: null,
+      rshakeAlertCredentialIssuedAt: null,
+    });
+  }
+
+  return {
+    str: 'success',
+    payload: {
+      removedAccounts: linkedUsernames,
+      ownershipConfirmed: ownedByRequester,
+    },
+  };
+}
