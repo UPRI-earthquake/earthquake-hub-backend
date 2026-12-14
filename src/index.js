@@ -1,3 +1,10 @@
+const deploymentEnvironment = process.env.EHUB_DEPLOYMENT_ENV;
+if (deploymentEnvironment !== undefined &&
+    !['development', 'staging', 'production'].includes(deploymentEnvironment)) {
+  console.error('EHUB_DEPLOYMENT_ENV must be development, staging, or production.');
+  process.exit(1);
+}
+
 const dns = require('dns');
 const os = require('os');
 const http = require('http');
@@ -5,6 +12,10 @@ const app = require('./app');
 const MessagingService = require('./services/messaging.service');
 const JobLockCleanupService = require('./services/jobLockCleanup.service');
 const logger = require('./middlewares/logger.middleware');
+
+logger.info(deploymentEnvironment
+  ? `Deployment environment: ${deploymentEnvironment}`
+  : 'Deployment environment is unset (standalone or legacy startup).');
 
 // cron setup
 const { startEnrichmentScheduler } = require('./job/enrichment.job');
