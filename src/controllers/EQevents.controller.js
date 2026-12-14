@@ -96,6 +96,40 @@ exports.getEQEventByPublicID = async (req, res, next) => {
   }
 }
 
+const recentNearbyQuerySchema = Joi.object({
+  lat: Joi.number().min(-90).max(90).required(),
+  long: Joi.number().min(-180).max(180).required(),
+});
+
+exports.getRecentNearbyEQEvent = async (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+
+  try {
+    const { error, value } = recentNearbyQuerySchema.validate(req.query);
+    if (error) throw error;
+
+    const event = await EQEventsService.getRecentNearbyEvent(value.lat, value.long);
+    if (!event) {
+      res.message = 'No recent nearby earthquake was found.';
+      return res.status(200).json({
+        status: responseCodes.GENERIC_SUCCESS,
+        message: res.message,
+        payload: null,
+      });
+    }
+
+    const [updatedEvent] = await EQEventsService.addPlacesAttribute([event]);
+    res.message = 'EQ event acquired successfully';
+    return res.status(200).json({
+      status: responseCodes.GENERIC_SUCCESS,
+      message: res.message,
+      payload: updatedEvent || event,
+    });
+  } catch (err) {
+    return next(err);
+  }
+};
+
 // update onlineStations for all events
 exports.updateOnlineStations = async (req, res, next) => {
   try {

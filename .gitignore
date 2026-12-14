@@ -12,3 +12,4 @@ https_data/certbot/conf/*
 public/uploads_dev/*
 !public/uploads_dev/.gitkeep
 
+exec

@@ -175,9 +175,25 @@ const createEventsRepo = (db, {
   // --- Reads ---
 
   // Newest first, as MongoDB returned them (its query walked the descending OT index)
+  const byOriginTime = (startTime, endTime) => db('events')
+    .whereBetween('origin_time', [toDate(startTime), toDate(endTime)])
+    .orderBy([{ column: 'origin_time', order: 'desc' }, { column: 'legacy_mongo_id' }, { column: 'id' }]);
+
   async function listByOriginTime(startTime, endTime) {
-    return withRows(await db('events').whereBetween('origin_time', [toDate(startTime), toDate(endTime)])
-      .orderBy([{ column: 'origin_time', order: 'desc' }, { column: 'legacy_mongo_id' }, { column: 'id' }]));
+    return withRows(await byOriginTime(startTime, endTime));
+  }
+
+  function listNearbyCandidates(startTime, endTime, minMagnitude) {
+    return byOriginTime(startTime, endTime)
+      .where('magnitude', '>=', minMagnitude)
+      .whereNotNull('location')
+      .select({
+        publicID: 'public_id',
+        OT: 'origin_time',
+        latitude_value: 'latitude',
+        longitude_value: 'longitude',
+        magnitude_value: 'magnitude',
+      });
   }
 
   const findByPublicID = (publicID) => findOne({ public_id: String(publicID) });
@@ -480,6 +496,7 @@ const createEventsRepo = (db, {
 
   return {
     listByOriginTime,
+    listNearbyCandidates,
     findByPublicID,
     findRefById,
     listSignificanceCandidates,
