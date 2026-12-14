@@ -129,6 +129,23 @@ describe.each(backends)('events repository ($name)', ({ name, start, timeout }) 
       });
     });
 
+    test('listNearbyCandidates returns only ranking fields for recent events with usable locations and magnitudes', async () => {
+      const startTime = at('2026-05-01T06:00:00.000Z');
+      const endTime = at('2026-05-01T08:00:00.000Z');
+      await ingest('ev-before', { OT: at('2026-05-01T05:59:59.999Z') });
+      await ingest('ev-start', { OT: startTime, magnitude_value: 2.5 });
+      await ingest('ev-end', { OT: endTime });
+      await ingest('ev-after', { OT: at('2026-05-01T08:00:00.001Z') });
+      await ingest('ev-weak', { magnitude_value: 2.49 });
+      await ingest('ev-missing-location', { latitude_value: null });
+      await ingest('ev-invalid-location', { latitude_value: 91 });
+
+      expect(await Events.listNearbyCandidates(startTime, endTime, 2.5)).toEqual([
+        { publicID: 'ev-end', OT: endTime, latitude_value: 14.6, longitude_value: 121.05, magnitude_value: 4.5 },
+        { publicID: 'ev-start', OT: startTime, latitude_value: 14.6, longitude_value: 121.05, magnitude_value: 2.5 },
+      ]);
+    });
+
     test('an old record missing fields comes back with the defaults the API always showed', async () => {
       await backend.insertRaw({ publicID: 'ev-old', OT: at('2026-05-01T08:00:00.000Z') });
 

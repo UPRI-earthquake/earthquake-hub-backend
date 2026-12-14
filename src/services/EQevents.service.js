@@ -124,6 +124,50 @@ async function getEventByPublicID(publicID) {
   return EventsRepo.findByPublicID(publicID);
 }
 
+const NEARBY_MAX_AGE_MINUTES = 120;
+const NEARBY_MAX_DISTANCE_KM = 300;
+const NEARBY_MIN_MAGNITUDE = 2.5;
+const NEARBY_RECENCY_DECAY_MINUTES = 60;
+const NEARBY_PROXIMITY_DECAY_KM = 100;
+const NEARBY_RECENCY_WEIGHT = 0.35;
+const NEARBY_PROXIMITY_WEIGHT = 0.45;
+const NEARBY_MAGNITUDE_WEIGHT = 0.20;
+const EARTH_RADIUS_KM = 6371;
+const MS_PER_MINUTE = 60_000;
+
+async function getRecentNearbyEvent(lat, long) {
+  const now = Date.now();
+  const startTime = new Date(now - NEARBY_MAX_AGE_MINUTES * MS_PER_MINUTE);
+  const candidates = await EventsRepo.listNearbyCandidates(startTime, new Date(now), NEARBY_MIN_MAGNITUDE);
+  const userCoordinates = [long, lat];
+  let bestPublicID = null;
+  let bestScore = -Infinity;
+
+  for (const event of candidates) {
+    const { latitude_value: latitude, longitude_value: longitude, magnitude_value: magnitude } = event;
+    if (!Number.isFinite(magnitude) || magnitude < NEARBY_MIN_MAGNITUDE) continue;
+    if (!Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+        !Number.isFinite(longitude) || Math.abs(longitude) > 180) continue;
+
+    const distanceKm = EARTH_RADIUS_KM * turf.distance(userCoordinates, [longitude, latitude], { units: 'radians' });
+    if (!Number.isFinite(distanceKm) || distanceKm > NEARBY_MAX_DISTANCE_KM) continue;
+
+    const ageMinutes = (now - event.OT.getTime()) / MS_PER_MINUTE;
+    const magnitudeScore = Math.min(Math.max((magnitude - 2) / 6, 0), 1);
+    const score = NEARBY_RECENCY_WEIGHT * Math.exp(-ageMinutes / NEARBY_RECENCY_DECAY_MINUTES)
+      + NEARBY_PROXIMITY_WEIGHT * Math.exp(-distanceKm / NEARBY_PROXIMITY_DECAY_KM)
+      + NEARBY_MAGNITUDE_WEIGHT * magnitudeScore;
+
+    // The repository returns newest first, so equal scores keep the newer event.
+    if (score > bestScore) {
+      bestPublicID = event.publicID;
+      bestScore = score;
+    }
+  }
+
+  return bestPublicID === null ? null : getEventByPublicID(bestPublicID);
+}
+
 /***************************************************************************
   * distKM:
   *     Calculates the great-circle distance in kilometers between two points on the Earth's surface using the Haversine formula.
@@ -1380,6 +1424,7 @@ async function clearEventSummary(publicID) {
 module.exports = {
   getEventsList,
   getEventByPublicID,
+  getRecentNearbyEvent,
   addPlacesAttribute,
   addEQEvent,
   updateOnlineStationsForEvent,

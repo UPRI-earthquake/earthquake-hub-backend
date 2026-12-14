@@ -131,6 +131,61 @@ const {
 router.get('/', cacheSeconds(60), EQEventsController.getEQEvents);
 
 /**
+ * @swagger
+ * /eq-events/recent-nearby:
+ *   get:
+ *     summary: Get the highest-ranked recent earthquake near a location
+ *     description: |-
+ *       An earthquake qualifies if its origin time is within the past two hours, its epicenter is
+ *       within 300 km of the supplied coordinates, and its magnitude is 2.5 or greater.
+ *
+ *       The endpoint returns one earthquake. Ranking favors closer, more recent, and larger events,
+ *       so an older event can outrank a newer one. If scores tie, the more recent event ranks first.
+ *       If no earthquake qualifies, the endpoint returns HTTP 200 with `payload: null`.
+ *     tags: [EQ Events]
+ *     parameters:
+ *       - in: query
+ *         name: lat
+ *         required: true
+ *         schema:
+ *           type: number
+ *           minimum: -90
+ *           maximum: 90
+ *       - in: query
+ *         name: long
+ *         required: true
+ *         schema:
+ *           type: number
+ *           minimum: -180
+ *           maximum: 180
+ *     responses:
+ *       200:
+ *         description: Lookup completed successfully. The payload is null when no earthquake qualifies.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 status:
+ *                   type: number
+ *                   example: 0
+ *                 message:
+ *                   type: string
+ *                   example: EQ event acquired successfully
+ *                 payload:
+ *                   oneOf:
+ *                     - $ref: '#/components/schemas/Event'
+ *                     - type: object
+ *                       nullable: true
+ *                       enum: [null]
+ *       400:
+ *         description: Missing or invalid coordinates.
+ *       500:
+ *         description: Internal server error.
+ */
+router.get('/recent-nearby', EQEventsController.getRecentNearbyEQEvent);
+
+/**
   * @swagger
   * /eq-events/{publicID}:
   *   get:
